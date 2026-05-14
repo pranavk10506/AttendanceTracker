@@ -23,6 +23,12 @@ export default function CsvUpload() {
   const [validationRows, setValidationRows] = useState([]);
   const [results, setResults] = useState(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [workbook, setWorkbook] = useState(null);
+  const [sheetNames, setSheetNames] = useState([]);
+  const [selectedSheets, setSelectedSheets] = useState([]);
+  const [scheduleInfo, setScheduleInfo] = useState('');
+  const [showScheduleInput, setShowScheduleInput] = useState(false);
+  const [overlapReport, setOverlapReport] = useState(null);
 
   // Fetch import logs on mount
   useEffect(() => {
@@ -57,16 +63,41 @@ export default function CsvUpload() {
         });
       } else {
         const wb = XLSX.read(evt.target.result, { type: 'binary' });
-        const ws = wb.Sheets[wb.SheetNames[0]];
-        const data = XLSX.utils.sheet_to_json(ws);
-        setHeaders(Object.keys(data[0]));
-        setRawData(data);
-        setStep(2);
-        runAiMapping(Object.keys(data[0]), data.slice(0, 3));
+        setWorkbook(wb);
+        setSheetNames(wb.SheetNames);
+        
+        if (wb.SheetNames.length > 1) {
+          setStep(1.5); // New step for sheet selection
+        } else {
+          processSheet(wb, wb.SheetNames[0]);
+        }
       }
     };
     if (file.name.endsWith('.csv')) reader.readAsText(file);
     else reader.readAsBinaryString(file);
+  };
+
+  const processSheet = (wb, sheetName) => {
+    const ws = wb.Sheets[sheetName];
+    const data = XLSX.utils.sheet_to_json(ws);
+    if (!data || data.length === 0) {
+      alert(`Sheet "${sheetName}" is empty.`);
+      return;
+    }
+    setHeaders(Object.keys(data[0]));
+    setRawData(data);
+    setStep(2);
+    runAiMapping(Object.keys(data[0]), data.slice(0, 3));
+  };
+
+  const handleSheetSelection = () => {
+    if (selectedSheets.length === 0) {
+      alert("Please select at least one sheet.");
+      return;
+    }
+    // For now, we process the first selected sheet. 
+    // TODO: Support merging multiple sheets if needed.
+    processSheet(workbook, selectedSheets[0]);
   };
 
   const runAiMapping = async (headers, sample) => {
@@ -78,6 +109,10 @@ export default function CsvUpload() {
       const analysis = await mapColumnsWithAI(headers, sample);
       setAiAnalysis(analysis);
       setMapping(analysis.mapping);
+      
+      if (analysis.missingDates) {
+        setShowScheduleInput(true);
+      }
     } catch (error) {
       console.error("AI Mapping failed:", error);
       alert("AI Mapping failed: " + error.message + "\n\nPlease map columns manually.");
@@ -91,13 +126,42 @@ export default function CsvUpload() {
     }
   };
 
+  const handleScheduleSubmit = async () => {
+    if (!scheduleInfo) return;
+    setValidating(true);
+    try {
+      const dateHeaders = Object.keys(mapping).filter(h => mapping[h] === 'date');
+      const { dateMapping } = await suggestMissingDates(dateHeaders, scheduleInfo);
+      
+      // Update mapping with the suggested dates
+      const newMapping = { ...mapping };
+      Object.keys(dateMapping).forEach(header => {
+        newMapping[header] = `date:${dateMapping[header]}`;
+      });
+      setMapping(newMapping);
+      setShowScheduleInput(false);
+    } catch (error) {
+      console.error("Schedule suggestion failed:", error);
+      alert("Failed to suggest dates. Please enter them manually.");
+    } finally {
+      setValidating(false);
+    }
+  };
+
   const handleValidate = async () => {
     setValidating(true);
     try {
       const { data: existingStudents } = await supabase.from('students').select('*');
+      const { data: existingSessions } = await supabase.from('sessions').select('*');
+      
       const usnHeader = Object.keys(mapping).find(h => mapping[h] === 'usn');
       const nameHeader = Object.keys(mapping).find(h => mapping[h] === 'student_name');
-      const dateHeaders = Object.keys(mapping).filter(h => mapping[h] === 'date');
+      const dateHeaders = Object.keys(mapping).filter(h => mapping[h] === 'date' || mapping[h].startsWith('date:'));
+
+      // AI Deduplication Check
+      const fileDates = dateHeaders.map(h => mapping[h].startsWith('date:') ? mapping[h].split(':')[1] : h);
+      const overlapAnalysis = await detectOverlapAndReason(fileDates, existingSessions);
+      setOverlapReport(overlapAnalysis);
 
       if (!usnHeader && !aiAnalysis.isPivoted) {
         throw new Error("Mapping must include USN.");
@@ -117,6 +181,7 @@ export default function CsvUpload() {
 
             const status = val.toString().toUpperCase() === 'TRUE' || 
                            val.toString().toUpperCase() === 'P' || 
+                           val.toString().toUpperCase() === '✓' ||
                            val.toString() === '1';
             
             const student = existingStudents.find(s => s.usn === usn);
@@ -136,11 +201,20 @@ export default function CsvUpload() {
               }
             }
 
+            // Check if this date is flagged for SKIP by AI
+            const mappedDate = mapping[dateCol].startsWith('date:') ? mapping[dateCol].split(':')[1] : dateCol;
+            const overlap = overlapAnalysis.overlaps.find(o => o.date === mappedDate && o.recommendation === 'SKIP');
+            if (overlap) {
+              validationStatus = 'warning';
+              reason = `Already exists: ${overlap.reason}`;
+              suggestion = 'IGNORE';
+            }
+
             rows.push({
               index: idx,
               usn,
               name,
-              date: dateCol,
+              date: mappedDate,
               present: status,
               status: validationStatus,
               reason,
@@ -151,7 +225,7 @@ export default function CsvUpload() {
           });
         } else {
           // Single session logic
-          const dateHeader = Object.keys(mapping).find(h => mapping[h] === 'date');
+          const dateHeader = Object.keys(mapping).find(h => mapping[h] === 'date' || mapping[h].startsWith('date:'));
           const statusHeader = Object.keys(mapping).find(h => mapping[h] === 'attendance_status');
           
           const val = rawRow[statusHeader];
@@ -176,11 +250,21 @@ export default function CsvUpload() {
             }
           }
 
+          const rawDate = rawRow[dateHeader] || (mapping[dateHeader].startsWith('date:') ? mapping[dateHeader].split(':')[1] : null);
+          const mappedDate = formatDate(rawDate, aiAnalysis.dateFormat);
+          
+          const overlap = overlapAnalysis.overlaps.find(o => o.date === mappedDate && o.recommendation === 'SKIP');
+          if (overlap) {
+            validationStatus = 'warning';
+            reason = `Already exists: ${overlap.reason}`;
+            suggestion = 'IGNORE';
+          }
+
           rows.push({
             index: idx,
             usn,
             name,
-            date: rawRow[dateHeader],
+            date: mappedDate,
             present: status,
             status: validationStatus,
             reason,
@@ -287,7 +371,11 @@ export default function CsvUpload() {
 
   const formatDate = (dateStr, format) => {
     if (!dateStr) return null;
+    if (typeof dateStr !== 'string') dateStr = dateStr.toString();
     
+    // If it's already YYYY-MM-DD, return as is
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+
     // Handle DD/MM/YY or DD/MM/YYYY
     if (dateStr.includes('/')) {
       const parts = dateStr.split('/');
@@ -301,9 +389,15 @@ export default function CsvUpload() {
       return `${y}-${m}-${d}`;
     }
     
-    // Handle YYYY-MM-DD (ISO)
+    // Handle YYYY-MM-DD (ISO) with time
     if (dateStr.includes('-')) {
       return dateStr.split('T')[0];
+    }
+
+    // Handle Excel Serial Dates (if they come as numbers/strings)
+    if (!isNaN(dateStr) && dateStr.length > 4) {
+      const date = new Date((dateStr - 25569) * 86400 * 1000);
+      return date.toISOString().split('T')[0];
     }
 
     return dateStr;
@@ -380,6 +474,37 @@ export default function CsvUpload() {
           </div>
         )}
 
+        {step === 1.5 && (
+          <div className="card p-12 space-y-8 animate-in fade-in zoom-in duration-300">
+            <div className="text-center">
+              <h3 className="text-h2 text-fg-primary mb-2">Select Sheets to Import</h3>
+              <p className="text-fg-secondary">We detected multiple sheets in your spreadsheet. Choose which ones to process.</p>
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+              {sheetNames.map(name => (
+                <button
+                  key={name}
+                  onClick={() => setSelectedSheets(prev => 
+                    prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]
+                  )}
+                  className={`p-4 rounded-xl border transition-all text-left flex items-center justify-between ${
+                    selectedSheets.includes(name) 
+                    ? 'border-accent-glow bg-accent-glow/5 text-fg-primary shadow-[0_0_15px_rgba(99,102,241,0.1)]' 
+                    : 'border-border-default bg-surface hover:border-fg-tertiary text-fg-tertiary'
+                  }`}
+                >
+                  <span className="truncate mr-2">{name}</span>
+                  {selectedSheets.includes(name) && <CheckCircle2 size={16} className="text-accent-glow shrink-0" />}
+                </button>
+              ))}
+            </div>
+            <div className="flex justify-end gap-4 pt-8">
+              <button onClick={() => setStep(1)} className="btn-secondary">Back</button>
+              <button onClick={handleSheetSelection} className="btn-primary px-8">Continue</button>
+            </div>
+          </div>
+        )}
+
         {step === 2 && (
           <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
             <div className="card p-8 bg-surface-raised flex items-center justify-between">
@@ -400,6 +525,37 @@ export default function CsvUpload() {
             </div>
 
             <div className="card p-0 overflow-x-auto">
+              {showScheduleInput && (
+                <div className="p-8 bg-accent-glow/5 border-b border-accent-glow/20">
+                  <div className="flex items-start gap-4">
+                    <div className="w-10 h-10 rounded-full bg-accent-glow/10 text-accent-glow flex items-center justify-center shrink-0">
+                      <HelpCircle size={20} />
+                    </div>
+                    <div className="flex-1 space-y-4">
+                      <div>
+                        <h4 className="text-sm font-medium text-fg-primary mb-1">Incomplete Date Headers Detected</h4>
+                        <p className="text-xs text-fg-secondary">Tell us your typical class schedule, and AI will suggest the dates.</p>
+                      </div>
+                      <div className="flex gap-4">
+                        <input 
+                          type="text" 
+                          placeholder="e.g., Every Monday and Thursday"
+                          value={scheduleInfo}
+                          onChange={(e) => setScheduleInfo(e.target.value)}
+                          className="flex-1 bg-surface-inset border border-border-default rounded-lg px-4 py-2 text-sm focus:border-accent-glow outline-none"
+                        />
+                        <button 
+                          onClick={handleScheduleSubmit}
+                          disabled={validating}
+                          className="btn-primary py-2 px-6 text-sm"
+                        >
+                          {validating ? 'Processing...' : 'Suggest Dates'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
               <table className="w-full text-left min-w-[800px]">
                 <thead className="bg-surface/50 border-b border-border-subtle">
                   <tr>
@@ -438,6 +594,27 @@ export default function CsvUpload() {
 
         {step === 3 && (
           <div className="space-y-8 animate-in fade-in duration-700">
+            {overlapReport?.overlaps?.length > 0 && (
+              <div className="card p-6 bg-warning/5 border-warning/20">
+                <div className="flex items-start gap-4">
+                  <AlertCircle className="text-warning shrink-0" size={24} />
+                  <div>
+                    <h3 className="text-h3 text-fg-primary mb-2">Duplicate Sessions Detected</h3>
+                    <p className="text-sm text-fg-secondary mb-4">{overlapReport.summary}</p>
+                    <div className="flex flex-wrap gap-3">
+                      {overlapReport.overlaps.map((o, idx) => (
+                        <div key={idx} className="pill bg-surface-raised border border-border-default text-xs flex items-center gap-2">
+                          <span className="font-mono">{o.date}</span>
+                          <span className={`font-bold ${o.recommendation === 'SKIP' ? 'text-danger' : 'text-success'}`}>
+                            {o.recommendation}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="card p-8 bg-surface-raised flex items-center justify-between border-border-strong">
               <div className="flex items-center gap-4">
                 <div className={`w-12 h-12 rounded-xl flex items-center justify-center ${isAnalyzing ? 'bg-accent-glow/10 text-accent-glow' : 'bg-success/10 text-success'}`}>
